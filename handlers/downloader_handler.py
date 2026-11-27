@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from html import escape
+from time import perf_counter
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -179,15 +180,25 @@ async def _run_download(
                             result.file_path.name,
                         )
 
-                await upload_large_file(
-                    chat_id=message.chat.id,
-                    file_path=result.file_path,
-                    caption=caption,
-                    is_audio=audio_only,
-                    width=width,
-                    height=height,
-                    duration=duration,
-                )
+                upload_started_at = perf_counter()
+                try:
+                    await upload_large_file(
+                        chat_id=message.chat.id,
+                        file_path=result.file_path,
+                        caption=caption,
+                        is_audio=audio_only,
+                        width=width,
+                        height=height,
+                        duration=duration,
+                    )
+                finally:
+                    logger.info(
+                        "Large file upload timing session=%s platform=%s bytes=%d telethon_seconds=%.2f",
+                        result.file_path.parent.name,
+                        platform,
+                        actual_size,
+                        perf_counter() - upload_started_at,
+                    )
             else:
                 file_input = FSInputFile(result.file_path)
 

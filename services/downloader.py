@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 import yt_dlp
 
@@ -73,6 +74,16 @@ def _is_instagram_url(url: str) -> bool:
     return "instagram.com" in normalized
 
 
+def _normalize_tiktok_url(url: str) -> str:
+    parts = urlsplit(url)
+    host = parts.netloc.lower()
+    if host in {"tiktok.com", "tiktokv.com"} and parts.path.startswith(
+        ("/@", "/embed/", "/share/video/")
+    ):
+        return parts._replace(netloc="www." + host).geturl()
+    return url
+
+
 _EXTRACTOR_ARGS_YOUTUBE: dict = {
     "youtube": {
         "player_client": ["mweb"],
@@ -103,18 +114,18 @@ def _youtube_extractor_args_variants(url: str) -> tuple[dict, ...]:
 
 
 def _get_runtime_options(url: str) -> dict:
-    """Tell yt-dlp where the Deno runtime is for the YouTube POT provider."""
+    """Keep configured Deno and enable local Node when Deno is unavailable."""
     if not _is_youtube_url(url):
         return {}
 
-    return {
-        "js_runtimes": {
-            "deno": {
-                "path": os.getenv("DENO_PATH", "/usr/local/bin/deno"),
-            }
-        }
-    }
+    deno_path = os.getenv("DENO_PATH") or shutil.which("deno")
+    if deno_path:
+        return {"js_runtimes": {"deno": {"path": deno_path}}}
 
+    node_path = shutil.which("node")
+    if node_path:
+        return {"js_runtimes": {"node": {"path": node_path}}}
+    return {}
 
 
 # ── Concurrency + cancellation ────────────────────────────────────────────────
@@ -125,9 +136,8 @@ _cancel_flags: dict[int, asyncio.Event] = {}
 
 # ── Quality format selectors ──────────────────────────────────────────────────
 #
-# Every selector ends with /best as an unconditional catch-all.
-# This means yt-dlp will NEVER raise "Requested format not available" —
-# if the preferred quality doesn't exist it silently falls back to best.
+# Every selector ends with /best so a missing quality can fall back to an
+# available combined stream. A client with no playable formats can still fail.
 #
 # Reading order (yt-dlp tries left → right, picks first match):
 #   1. mp4 video + m4a audio merged  (best compatibility, needs FFmpeg)
@@ -284,8 +294,29 @@ def _extract_instagram_info_sync(url: str) -> dict:
     }
 
 
+def _extract_with_yt_dlp(url: str, options: dict, *, download: bool) -> dict:
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            return ydl.extract_info(url, download=download)
+    except yt_dlp.utils.DownloadError as exc:
+        error = str(exc).lower()
+        if not (
+            _is_instagram_url(url)
+            and options.get("cookiefile")
+            and "video info extraction failed" in error
+            and "http error 401" in error
+        ):
+            raise
+
+    logger.info("Instagram rejected the cookie session; retrying public extraction.")
+    public_options = {key: value for key, value in options.items() if key != "cookiefile"}
+    with yt_dlp.YoutubeDL(public_options) as ydl:
+        return ydl.extract_info(url, download=download)
+
+
 def _extract_info_sync(url: str) -> dict:
     """Blocking metadata fetch — no download."""
+    url = _normalize_tiktok_url(url)
     cookies_file, temporary_cookies_file = _get_cookies_file(url)
     ydl_opts: dict = {
         "quiet": True,
@@ -305,8 +336,7 @@ def _extract_info_sync(url: str) -> dict:
         ydl_opts["cookiefile"] = cookies_file
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            return ydl.extract_info(url, download=False)
+        return _extract_with_yt_dlp(url, ydl_opts, download=False)
     except yt_dlp.utils.DownloadError:
         if _is_instagram_url(url):
             logger.info("yt-dlp Instagram metadata failed; trying instaloader fallback.")
@@ -517,6 +547,18 @@ def _normalise_video_for_telegram(video_path: Path) -> Path:
     return output_path
 
 
+def _prepare_downloaded_video(video_path: Path, source_started_at: float) -> Path:
+    prepare_started_at = time.perf_counter()
+    prepared = _normalise_video_for_telegram(video_path)
+    logger.info(
+        "Video timing session=%s source_seconds=%.2f telegram_prepare_seconds=%.2f",
+        video_path.parent.name,
+        prepare_started_at - source_started_at,
+        time.perf_counter() - prepare_started_at,
+    )
+    return prepared
+
+
 def _extract_audio_from_video(video_path: Path, output_dir: Path) -> Path:
     """Extract a Telegram-friendly MP3 from a fallback video download."""
     output_path = output_dir / "media.mp3"
@@ -540,6 +582,7 @@ def _download_instagram_fallback_sync(
     audio_only: bool,
 ) -> tuple[Path, dict]:
     """Download Instagram media with instaloader when yt-dlp cannot."""
+    source_started_at = time.perf_counter()
     try:
         from services.instagram_downloader import InstagramFallbackError, download_instagram
     except ModuleNotFoundError as exc:
@@ -558,7 +601,7 @@ def _download_instagram_fallback_sync(
     info = _extract_instagram_info_sync(url)
     if audio_only:
         return _extract_audio_from_video(downloaded, output_path), info
-    return _normalise_video_for_telegram(downloaded), info
+    return _prepare_downloaded_video(downloaded, source_started_at), info
 
 
 def _download_sync(
@@ -569,6 +612,7 @@ def _download_sync(
     progress_hook: Callable[[dict], None],
 ) -> tuple[Path, dict]:
     """Blocking download — run inside a thread executor."""
+    url = _normalize_tiktok_url(url)
     cookies_file, temporary_cookies_file = _get_cookies_file(url)
     outtmpl = str(output_path / "media.%(ext)s")
 
@@ -606,10 +650,7 @@ def _download_sync(
     if not audio_only:
         ydl_opts["merge_output_format"] = "mp4"
 
-    def run_download_with(options: dict) -> dict:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            return ydl.extract_info(url, download=True)
-
+    source_started_at = time.perf_counter()
     try:
         try:
             last_error: yt_dlp.utils.DownloadError | None = None
@@ -620,17 +661,20 @@ def _download_sync(
                 attempt_opts = dict(ydl_opts)
                 attempt_opts["extractor_args"] = extractor_args
                 try:
-                    info = run_download_with(attempt_opts)
+                    info = _extract_with_yt_dlp(url, attempt_opts, download=True)
                     break
                 except yt_dlp.utils.DownloadError as exc:
                     last_error = exc
                     if not _is_youtube_url(url):
                         raise
-                    msg = str(exc).lower()
+                    msg = str(exc).lower().replace("’", "'")
                     retryable = (
                         "403" in msg
                         or "forbidden" in msg
                         or "unable to download video data" in msg
+                        or "requested format is not available" in msg
+                        or "no video formats found" in msg
+                        or "sign in to confirm you're not a bot" in msg
                     )
                     if not retryable or attempt == len(_EXTRACTOR_ARGS_YOUTUBE_FALLBACKS):
                         raise
@@ -670,7 +714,7 @@ def _download_sync(
             raise FileNotFoundError("Download completed but output video was not found.")
 
         found = max(candidates, key=lambda item: item.stat().st_size)
-        return _normalise_video_for_telegram(found), info
+        return _prepare_downloaded_video(found, source_started_at), info
     finally:
         _remove_temp_cookies_file(cookies_file, temporary_cookies_file)
 
@@ -841,7 +885,7 @@ def _friendly_error(raw: str) -> str:
     if "removed" in lower or "no longer available" in lower:
         return "❌ This content has been removed or is no longer available."
     if "unsupported url" in lower:
-        return "❌ This URL is not supported. Try YouTube, Instagram, or Facebook."
+        return "❌ This URL is not supported. Try YouTube, TikTok, Instagram, or Facebook."
     if "too large" in lower or "max filesize" in lower:
         return f"❌ File exceeds the {settings.max_file_size_mb} MB limit."
     if "network" in lower or "connection" in lower:

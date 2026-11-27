@@ -11,6 +11,11 @@ from urllib.parse import urlparse
 # Platforms explicitly supported by yt-dlp that we advertise.
 # Threads uses the Instagram/Meta extractor in yt-dlp (no extra install needed).
 SUPPORTED_PLATFORMS: dict[str, re.Pattern[str]] = {
+    "TikTok": re.compile(
+        r"^https?://(?:(?:www\.)?tiktokv?\.com/(?:embed/\d+|(?:share|@[\w.-]*)/video/\d+)"
+        r"|(?:vm|vt)\.tiktok\.com/\w+|(?:www\.)?tiktok\.com/t/\w+)(?=$|[/?#])",
+        re.IGNORECASE,
+    ),
     "YouTube": re.compile(
         r"(youtube\.com/(watch|shorts|live)|youtu\.be/)", re.IGNORECASE
     ),

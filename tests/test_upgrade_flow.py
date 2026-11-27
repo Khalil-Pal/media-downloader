@@ -813,6 +813,19 @@ class UpgradeStaticTests(unittest.TestCase):
             ):
                 self.assertIn(expected, help_text, f"Missing {expected!r} in {lang}")
 
+    def test_onboarding_uses_paste_and_pick_instructions(self) -> None:
+        for lang in ("en", "ar", "ru"):
+            translations = json.loads(
+                (PROJECT_ROOT / f"{lang}.json").read_text(encoding="utf-8")
+            )
+            for key in ("help", "welcome", "menu_about"):
+                with self.subTest(lang=lang, key=key):
+                    copy = translations[key]
+                    self.assertIn(translations["menu_download_instruction"], copy)
+                    self.assertIn("TikTok", copy)
+                    self.assertNotIn("/download", copy)
+                    self.assertNotIn("/audio", copy)
+
     def test_env_example_contains_only_placeholders(self) -> None:
         example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("PAYMENT_INFO_RUB", example)

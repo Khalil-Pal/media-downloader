@@ -74,6 +74,7 @@ _COMMANDS_ADMIN = _COMMANDS_EN + [
     BotCommand(command="stats",      description="Bot statistics"),
     BotCommand(command="users",      description="Registered user count"),
     BotCommand(command="broadcast",  description="Send message to all users"),
+    BotCommand(command="grantplan",  description="Grant a paid plan to a user"),
 ]
 
 

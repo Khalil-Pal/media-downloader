@@ -11,6 +11,7 @@ import shutil
 import uuid
 import warnings
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +33,7 @@ PDF_LIBREOFFICE_FILTERS = {
     "pptx": ("impress_pdf_import", "Impress MS PowerPoint 2007 XML"),
 }
 DOCX_TO_PPTX = ("docx", "pptx")
+SLIDE_BULLET_LIMIT = 5
 AUDIO_VIDEO_EXTENSIONS = {
     "3gp", "aac", "aiff", "ape", "avi", "flac", "flv", "m4a", "m4v",
     "mkv", "mov", "mp3", "mp4", "mpeg", "mpg", "oga", "ogg", "opus",
@@ -270,7 +272,7 @@ async def _convert_to_mp3(input_path: Path, output_path: Path) -> None:
         [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(input_path),
-            "-vn", "-codec:a", "libmp3lame", "-b:a", "192k",
+            "-vn", "-codec:a", "libmp3lame", "-q:a", "0",
             str(output_path),
         ],
         "ffmpeg",
@@ -279,25 +281,62 @@ async def _convert_to_mp3(input_path: Path, output_path: Path) -> None:
 
 def _convert_image(input_path: Path, output_path: Path, target_format: str) -> None:
     try:
-        from PIL import Image
+        from PIL import Image, ImageCms, ImageOps
     except ModuleNotFoundError as exc:
         raise ConversionError("missing_tool") from exc
 
     output_path.unlink(missing_ok=True)
-    with Image.open(input_path) as image:
+    with Image.open(input_path) as source:
+        image = ImageOps.exif_transpose(source)
+        profile = image.info.get("icc_profile")
+
+        if image.mode == "CMYK":
+            try:
+                if profile:
+                    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+                    image = ImageCms.profileToProfile(
+                        image, BytesIO(profile), srgb, outputMode="RGB"
+                    )
+                    profile = srgb.tobytes()
+                else:
+                    image = image.convert("RGB")
+            except (OSError, ValueError, ImageCms.PyCMSError):
+                image = image.convert("RGB")
+                profile = None
+
+        if target_format == "png":
+            image.save(output_path, format="PNG", icc_profile=profile)
+            return
+
+        if image.mode.startswith("I;16"):
+            transparency = image.info.get("transparency")
+            image = image.point(lambda value: value / 257).convert("L")
+            if isinstance(transparency, int):
+                image.info["transparency"] = transparency // 257
+
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
         if target_format == "jpg":
-            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+            if has_alpha:
                 rgba = image.convert("RGBA")
                 background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                 background.alpha_composite(rgba)
-                converted = background.convert("RGB")
+                mode = "L" if image.mode in {"L", "LA"} else "RGB"
+                converted = background.convert(mode)
             else:
-                converted = image.convert("RGB")
-            converted.save(output_path, format="JPEG", quality=95, optimize=True)
+                converted = image if image.mode == "L" else image.convert("RGB")
+            converted.save(
+                output_path, format="JPEG", quality=95, subsampling=0,
+                optimize=True, icc_profile=profile,
+            )
             return
 
-        save_format = "PNG" if target_format == "png" else "WEBP"
-        image.save(output_path, format=save_format)
+        # WebP stores RGB, including when the source uses a grayscale profile.
+        if image.mode not in {"RGB", "RGBA", "P", "PA"}:
+            profile = None
+        image.convert("RGBA" if has_alpha else "RGB").save(
+            output_path, format="WEBP", lossless=source.format == "PNG",
+            quality=95, exact=True, icc_profile=profile,
+        )
 
 
 async def _convert_with_libreoffice(
@@ -540,15 +579,27 @@ def _convert_docx_to_pptx(input_path: Path, output_path: Path) -> None:
 
 
 def _add_slide(presentation, title: str, bullet_texts: list[str]) -> None:
+    from pptx.enum.text import MSO_AUTO_SIZE
+
     slide = presentation.slides.add_slide(presentation.slide_layouts[1])
     slide.shapes.title.text = title or "Document"
+    title_frame = slide.shapes.title.text_frame
+    title_frame.word_wrap = True
+    title_frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
     placeholder = slide.placeholders[1]
     text_frame = placeholder.text_frame
     text_frame.clear()
+    text_frame.word_wrap = True
+    text_frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
     for index, text in enumerate(bullet_texts or [""]):
         paragraph = text_frame.paragraphs[0] if index == 0 else text_frame.add_paragraph()
         paragraph.text = text
         paragraph.level = 0
+
+
+def _add_section_slides(presentation, title: str, paragraphs: list[str]) -> None:
+    for index in range(0, max(1, len(paragraphs)), SLIDE_BULLET_LIMIT):
+        _add_slide(presentation, title, paragraphs[index:index + SLIDE_BULLET_LIMIT])
 
 
 def _build_heading_slides(presentation, paragraphs: list) -> None:
@@ -559,7 +610,7 @@ def _build_heading_slides(presentation, paragraphs: list) -> None:
         text = paragraph.text.strip()
         if _is_heading_1(paragraph):
             if current_title is not None:
-                _add_slide(presentation, current_title, current_body)
+                _add_section_slides(presentation, current_title, current_body)
             current_title = text
             current_body = []
         elif current_title is None:
@@ -569,14 +620,14 @@ def _build_heading_slides(presentation, paragraphs: list) -> None:
             current_body.append(text)
 
     if current_title is not None:
-        _add_slide(presentation, current_title, current_body)
+        _add_section_slides(presentation, current_title, current_body)
 
 
-def _build_chunked_slides(presentation, paragraphs: list, chunk_size: int = 5) -> None:
+def _build_chunked_slides(presentation, paragraphs: list) -> None:
     texts = [paragraph.text.strip() for paragraph in paragraphs]
-    for index in range(0, len(texts), chunk_size):
-        chunk = texts[index:index + chunk_size]
-        title = f"Document Part {index // chunk_size + 1}"
+    for index in range(0, len(texts), SLIDE_BULLET_LIMIT):
+        chunk = texts[index:index + SLIDE_BULLET_LIMIT]
+        title = f"Document Part {index // SLIDE_BULLET_LIMIT + 1}"
         _add_slide(presentation, title, chunk)
 
 

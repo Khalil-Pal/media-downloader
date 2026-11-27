@@ -17,10 +17,11 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Mapping
 
 import asyncpg
 
-from services.plans import Plan, get_plan
+from services.payments import Action, FREE_USAGE_COLUMNS, Plan, free_usage_limit, get_plan
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,12 @@ _memory_failed_downloads = 0
 _memory_payments: dict[int, dict] = {}
 _memory_user_plans: dict[int, dict] = {}
 _memory_cancelled_payment_refs: dict[str, dict] = {}
+_memory_admin_plan_grants: list[dict] = []
 _memory_next_payment_id = 1
+
+
+class PlanGrantError(Exception):
+    """A manual grant requires an administrator decision or a registered user."""
 
 
 async def init_db() -> None:
@@ -73,6 +79,12 @@ async def init_db() -> None:
         )
         await conn.execute(
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS free_started_at TIMESTAMPTZ"
+        )
+        await conn.execute(
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS free_downloads_used INTEGER NOT NULL DEFAULT 0"
+        )
+        await conn.execute(
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS free_conversions_used INTEGER NOT NULL DEFAULT 0"
         )
         await conn.execute(
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS package_uses_remaining INTEGER"
@@ -162,6 +174,19 @@ async def init_db() -> None:
             "ALTER TABLE user_plans DROP COLUMN IF EXISTS priority_level"
         )
         await conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_plan_grants (
+                id                      BIGSERIAL PRIMARY KEY,
+                admin_id                BIGINT NOT NULL,
+                user_id                 BIGINT NOT NULL,
+                previous_plan_key       TEXT NOT NULL,
+                previous_expires_at     TIMESTAMPTZ,
+                previous_package_uses   INTEGER,
+                plan_key                TEXT NOT NULL,
+                granted_at              TIMESTAMPTZ NOT NULL,
+                expires_at              TIMESTAMPTZ NOT NULL
+            )
+        """)
+        await conn.execute("""
             UPDATE users
             SET plan_type = CASE
                 WHEN plan = 'free' THEN 'free'
@@ -238,10 +263,8 @@ def _memory_register_user(user_id: int) -> dict[str, object | None]:
             "plan": "free",
             "plan_type": "free",
             "plan_expires_at": None,
-            "downloads_today": 0,
-            "conversions_today": 0,
-            "usage_reset_at": None,
-            "free_started_at": None,
+            "free_downloads_used": 0,
+            "free_conversions_used": 0,
             "package_uses_remaining": None,
             "package_expires_at": None,
             "payment_ref": None,
@@ -438,10 +461,8 @@ async def get_user_plan(user_id: int) -> dict | None:
                 plan,
                 plan_type,
                 plan_expires_at,
-                downloads_today,
-                conversions_today,
-                usage_reset_at,
-                free_started_at,
+                free_downloads_used,
+                free_conversions_used,
                 package_uses_remaining,
                 package_expires_at,
                 payment_ref,
@@ -478,6 +499,8 @@ async def set_user_plan(
     user_id: int,
     plan: str,
     plan_expires_at: datetime | None,
+    *,
+    expected_expired_plan: tuple[str, datetime | None] | None = None,
 ) -> dict:
     (
         plan_type,
@@ -488,6 +511,10 @@ async def set_user_plan(
 
     if not _ready():
         user = _memory_register_user(user_id)
+        if expected_expired_plan is not None and (
+            user["plan"], user["package_expires_at"] or user["plan_expires_at"]
+        ) != expected_expired_plan:
+            return dict(user, user_id=user_id)
         user["plan"] = plan
         user["plan_type"] = plan_type
         user["plan_expires_at"] = subscription_expires_at
@@ -506,6 +533,7 @@ async def set_user_plan(
         return dict(user, user_id=user_id)
 
     if plan == "free":
+        expired_key, expired_at = expected_expired_plan or (None, None)
         async with _pool.acquire() as conn:
             row = await conn.fetchrow("""
                 INSERT INTO users (
@@ -538,8 +566,15 @@ async def set_user_plan(
                     payment_plan = NULL,
                     payment_requested_at = NULL,
                     payment_proof_requested_at = NULL
+                WHERE $2::TEXT IS NULL OR (
+                    users.plan = $2
+                    AND COALESCE(users.package_expires_at, users.plan_expires_at)
+                        IS NOT DISTINCT FROM $3::TIMESTAMPTZ
+                )
                 RETURNING *
-            """, user_id)
+            """, user_id, expired_key, expired_at)
+            if row is None:
+                row = await conn.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
             return dict(row)
 
     async with _pool.acquire() as conn:
@@ -574,84 +609,19 @@ async def set_user_plan(
         return dict(row)
 
 
-def _utc_datetime(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-async def prepare_free_usage_window(
-    user_id: int,
-    *,
-    now: datetime,
-    next_reset_at: datetime,
-) -> dict:
-    """Initialize the free trial and lazily reset its 24-hour counters."""
-    if not _ready():
-        user = _memory_register_user(user_id)
-        if not isinstance(user.get("free_started_at"), datetime):
-            user["free_started_at"] = now
-
-        reset_at = user.get("usage_reset_at")
-        reset_due = (
-            not isinstance(reset_at, datetime)
-            or _utc_datetime(reset_at) <= _utc_datetime(now)
-        )
-        if reset_due:
-            user["downloads_today"] = 0
-            user["conversions_today"] = 0
-            user["usage_reset_at"] = next_reset_at
-        return dict(user, user_id=user_id)
-
-    async with _pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            INSERT INTO users (
-                user_id,
-                free_started_at,
-                usage_reset_at,
-                downloads_today,
-                conversions_today
-            )
-            VALUES ($1, $2, $3, 0, 0)
-            ON CONFLICT (user_id) DO UPDATE SET
-                free_started_at = COALESCE(users.free_started_at, $2),
-                downloads_today = CASE
-                    WHEN users.usage_reset_at IS NULL
-                      OR users.usage_reset_at <= $2
-                    THEN 0
-                    ELSE users.downloads_today
-                END,
-                conversions_today = CASE
-                    WHEN users.usage_reset_at IS NULL
-                      OR users.usage_reset_at <= $2
-                    THEN 0
-                    ELSE users.conversions_today
-                END,
-                usage_reset_at = CASE
-                    WHEN users.usage_reset_at IS NULL
-                      OR users.usage_reset_at <= $2
-                    THEN $3
-                    ELSE users.usage_reset_at
-                END
-            RETURNING *
-        """, user_id, now, next_reset_at)
-        return dict(row)
-
-
-async def increment_free_usage(user_id: int, action: str) -> dict | None:
-    """Increment one persisted free-plan daily counter."""
-    column = {
-        "download": "downloads_today",
-        "conversion": "conversions_today",
-    }.get(action)
-    if column is None:
-        raise ValueError(f"Unsupported free usage action: {action}")
+async def increment_free_usage(user_id: int, action: Action) -> dict | None:
+    """Increment the lifetime allowance counter after a successful delivery."""
+    column = FREE_USAGE_COLUMNS[action]
+    limit = free_usage_limit(action)
 
     if not _ready():
         user = _memory_users.get(user_id)
         if not user or user.get("plan_type") != "free":
             return None
-        user[column] = int(user.get(column) or 0) + 1
+        used = int(user.get(column) or 0)
+        if used >= limit:
+            return None
+        user[column] = used + 1
         return dict(user, user_id=user_id)
 
     async with _pool.acquire() as conn:
@@ -660,8 +630,9 @@ async def increment_free_usage(user_id: int, action: str) -> dict | None:
             SET {column} = {column} + 1
             WHERE user_id = $1
               AND plan_type = 'free'
+              AND {column} < $2
             RETURNING *
-        """, user_id)
+        """, user_id, limit)
         return dict(row) if row else None
 
 
@@ -1321,6 +1292,8 @@ async def approve_upgrade_payment(
     plan: Plan,
 ) -> tuple[dict, dict] | None:
     """Confirm a pending upgrade and activate its plan as one operation."""
+    if plan.duration_days is None:
+        raise ValueError("An upgrade requires a paid plan with a duration.")
     starts_at = _now()
     expires_at = starts_at + timedelta(days=plan.duration_days)
     (
@@ -1383,6 +1356,8 @@ async def approve_upgrade_payment(
 
 
 async def activate_user_plan(user_id: int, plan: Plan) -> dict:
+    if plan.duration_days is None:
+        raise ValueError("Activation requires a paid plan with a duration.")
     starts_at = _now()
     expires_at = starts_at + timedelta(days=plan.duration_days)
     (
@@ -1406,7 +1381,6 @@ async def activate_user_plan(user_id: int, plan: Plan) -> dict:
 
     async with _pool.acquire() as conn:
         async with conn.transaction():
-            row = await _upsert_user_plan(conn, user_id, plan, starts_at, expires_at)
             await conn.execute("""
                 INSERT INTO users (
                     user_id,
@@ -1434,7 +1408,97 @@ async def activate_user_plan(user_id: int, plan: Plan) -> dict:
                 package_uses_remaining,
                 package_expires_at,
             )
+            row = await _upsert_user_plan(conn, user_id, plan, starts_at, expires_at)
             return dict(row)
+
+
+def _grant_previous_plan(
+    user: Mapping | None,
+    starts_at: datetime,
+    replace_active: bool,
+) -> tuple[str, datetime | None, int | None]:
+    if user is None:
+        raise PlanGrantError("That user must start the bot before receiving a plan.")
+    if user["payment_status"] == "pending":
+        raise PlanGrantError("That user has a pending payment. Review it before granting a plan.")
+
+    previous_plan = user["plan"]
+    previous_expiry = user["package_expires_at"] or user["plan_expires_at"]
+    if previous_plan != "free" and (previous_expiry is None or previous_expiry > starts_at):
+        if not replace_active:
+            raise PlanGrantError(
+                "That user has an active plan. Add --replace to replace it and any remaining package credits."
+            )
+    return previous_plan, previous_expiry, user["package_uses_remaining"]
+
+
+async def grant_user_plan(
+    user_id: int,
+    plan: Plan,
+    admin_id: int,
+    *,
+    replace_active: bool = False,
+) -> dict:
+    """Activate a manual grant and audit it without recording a payment."""
+    if plan.duration_days is None:
+        raise ValueError("A manual grant requires a paid plan with a duration.")
+    starts_at = _now()
+    expires_at = starts_at + timedelta(days=plan.duration_days)
+    plan_type, subscription_expiry, package_uses, package_expiry = _plan_state_values(
+        plan.key, expires_at
+    )
+
+    if not _ready():
+        user = _memory_users.get(user_id)
+        previous_plan, previous_expiry, previous_uses = _grant_previous_plan(
+            user, starts_at, replace_active
+        )
+        if await get_pending_payment_for_user(user_id):
+            raise PlanGrantError("That user has a pending payment. Review it before granting a plan.")
+        user.update(
+            plan=plan.key, plan_type=plan_type, plan_expires_at=subscription_expiry,
+            package_uses_remaining=package_uses, package_expires_at=package_expiry,
+        )
+        _store_memory_user_plan(user_id, plan, starts_at, expires_at)
+        grant = dict(
+            id=len(_memory_admin_plan_grants) + 1, admin_id=admin_id, user_id=user_id,
+            previous_plan_key=previous_plan, previous_expires_at=previous_expiry,
+            previous_package_uses=previous_uses, plan_key=plan.key,
+            granted_at=starts_at, expires_at=expires_at,
+        )
+        _memory_admin_plan_grants.append(grant)
+        return dict(grant)
+
+    async with _pool.acquire() as conn:
+        async with conn.transaction():
+            user = await conn.fetchrow("SELECT * FROM users WHERE user_id = $1 FOR UPDATE", user_id)
+            previous_plan, previous_expiry, previous_uses = _grant_previous_plan(
+                user, starts_at, replace_active
+            )
+            if await conn.fetchval("""
+                SELECT EXISTS (
+                    SELECT 1 FROM payments WHERE user_id = $1 AND status = 'pending'
+                )
+            """, user_id):
+                raise PlanGrantError("That user has a pending payment. Review it before granting a plan.")
+
+            await conn.execute("""
+                UPDATE users
+                SET plan = $2, plan_type = $3, plan_expires_at = $4,
+                    package_uses_remaining = $5, package_expires_at = $6
+                WHERE user_id = $1
+            """, user_id, plan.key, plan_type, subscription_expiry, package_uses, package_expiry)
+            await _upsert_user_plan(conn, user_id, plan, starts_at, expires_at)
+            grant = await conn.fetchrow("""
+                INSERT INTO admin_plan_grants (
+                    admin_id, user_id, previous_plan_key, previous_expires_at,
+                    previous_package_uses, plan_key, granted_at, expires_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                RETURNING *
+            """, admin_id, user_id, previous_plan, previous_expiry, previous_uses,
+                plan.key, starts_at, expires_at)
+            return dict(grant)
 
 
 async def get_user_plan_details(user_id: int) -> dict | None:

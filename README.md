@@ -8,7 +8,7 @@ Fast, simple, and lightweight.
 
 ## ✨ Features
 
-* 🎥 Download YouTube videos
+* 🎥 Download YouTube and TikTok videos
 * 📸 Download Instagram reels/posts
 * 📘 Download Facebook videos
 * 🎵 Extract audio from supported videos
@@ -23,6 +23,7 @@ Fast, simple, and lightweight.
 ## 🚀 Supported Platforms
 
 * YouTube
+* TikTok video and share links
 * Instagram
 * Facebook
 
@@ -147,10 +148,9 @@ python main.py
 
 ### Media downloading
 
-1. Send a supported media URL.
-2. The bot detects the platform automatically.
-3. Downloads the media.
-4. Sends the file back to you.
+Paste the media link and choose the quality you want. Choose **Audio** for an MP3.
+
+The Free plan includes 3 total downloads (video or audio in any combination) and 2 file conversions, with a 500 MB plan cap. The allowance has no expiry. My Plan shows the remaining downloads and conversions.
 
 ### File converting
 
@@ -206,7 +206,6 @@ Planned features:
 * Database integration
 * User statistics
 * Payment system
-* TikTok support
 * VK support
 * Download history
 * Admin panel

@@ -15,8 +15,11 @@ from config.settings import settings
 from services import db
 from services.payments import (
     PAYMENT_PROOF_WINDOW_MINUTES,
+    PLANS,
     PURCHASABLE_PLANS,
     SUPPORTED_CURRENCIES,
+    free_uses_remaining,
+    free_usage_limit,
     get_plan,
     get_plan_amount,
     payment_proof_request_is_active,
@@ -190,14 +193,24 @@ def _pending_payment_text(lang: str, payment: dict) -> str:
     )
 
 
+def _free_plan_text(lang: str, user_plan: dict | None) -> str:
+    return t(
+        lang,
+        "my_plan_free_details",
+        downloads=free_uses_remaining(user_plan, "download"),
+        conversions=free_uses_remaining(user_plan, "conversion"),
+        max_file_size_mb=PLANS["free"].max_file_size_mb,
+    )
+
+
 async def _my_plan_text(user_id: int, lang: str) -> str:
     user_plan = await db.get_user_plan(user_id)
     if not user_plan or user_plan.get("plan_type") == "free":
-        return t(lang, "my_plan_free_details")
+        return _free_plan_text(lang, user_plan)
 
     plan_row = await db.get_user_plan_details(user_id)
     if not plan_row:
-        return t(lang, "my_plan_free_details")
+        return _free_plan_text(lang, user_plan)
 
     plan_row = dict(plan_row)
     if plan_row.get("plan_type") == "package":
@@ -329,7 +342,13 @@ async def cb_main_menu(callback: CallbackQuery) -> None:
 
     if action == "plans":
         await callback.message.answer(
-            t(lang, "menu_plans"),
+            t(
+                lang,
+                "menu_plans",
+                downloads=free_usage_limit("download"),
+                conversions=free_usage_limit("conversion"),
+                max_file_size_mb=PLANS["free"].max_file_size_mb,
+            ),
             reply_markup=plans_keyboard(lang),
         )
         return

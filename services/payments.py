@@ -13,6 +13,10 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 Action = Literal["download", "conversion"]
+FREE_USAGE_COLUMNS: dict[Action, str] = {
+    "download": "free_downloads_used",
+    "conversion": "free_conversions_used",
+}
 REFERENCE_ALPHABET = string.ascii_uppercase + string.digits
 SUPPORTED_CURRENCIES = ("USD", "ILS", "RUB")
 PAYMENT_PROOF_WINDOW_MINUTES = 30
@@ -26,13 +30,13 @@ class Plan:
     key: str
     name: str
     plan_type: Literal["free", "subscription", "package"]
-    duration_days: int
+    duration_days: int | None
     prices: dict[str, str]
     max_file_size_mb: int
     allows_downloads: bool
     allows_conversions: bool
-    daily_download_limit: int | None = None
-    daily_conversion_limit: int | None = None
+    free_download_limit: int = 0
+    free_conversion_limit: int = 0
     package_uses: int | None = None
 
     # Reserved metadata only. Actual 1080p/playlist enforcement belongs in
@@ -53,13 +57,13 @@ PLANS: dict[str, Plan] = {
         key="free",
         name="Free Plan - Starter",
         plan_type="free",
-        duration_days=2,
+        duration_days=None,
         prices={},
         max_file_size_mb=500,
         allows_downloads=True,
         allows_conversions=True,
-        daily_download_limit=10,
-        daily_conversion_limit=3,
+        free_download_limit=3,
+        free_conversion_limit=2,
     ),
     "downloader_pro": Plan(
         key="downloader_pro",
@@ -192,6 +196,16 @@ def _file_exceeds_plan(plan: Plan, file_size_bytes: int | None) -> bool:
     return file_size_bytes > plan.max_file_size_mb * 1024 * 1024
 
 
+def free_usage_limit(action: Action) -> int:
+    plan = PLANS["free"]
+    return plan.free_download_limit if action == "download" else plan.free_conversion_limit
+
+
+def free_uses_remaining(row: dict | None, action: Action) -> int:
+    used = int((row or {}).get(FREE_USAGE_COLUMNS[action]) or 0)
+    return max(0, free_usage_limit(action) - used)
+
+
 async def user_has_active_plan(user_id: int) -> bool:
     """Return True for active paid plans and lazily downgrade expired plans."""
     from services import db
@@ -212,7 +226,9 @@ async def user_has_active_plan(user_id: int) -> bool:
     if isinstance(expires_at, datetime) and _as_utc(expires_at) > datetime.now(timezone.utc):
         return True
 
-    await db.set_user_plan(user_id, "free", None)
+    await db.set_user_plan(
+        user_id, "free", None, expected_expired_plan=(row["plan"], expires_at)
+    )
     return False
 
 
@@ -242,30 +258,10 @@ async def check_usage_allowed(
     now = datetime.now(timezone.utc)
 
     if plan_type == "free":
-        row = await db.prepare_free_usage_window(
-            user_id,
-            now=now,
-            next_reset_at=now + timedelta(days=1),
-        )
-        free_started_at = row.get("free_started_at")
-        if (
-            isinstance(free_started_at, datetime)
-            and now >= _as_utc(free_started_at) + timedelta(days=plan.duration_days)
-        ):
-            return False, "free_expired"
         if _file_exceeds_plan(plan, file_size_bytes):
             return False, "file_too_large_for_plan"
-
-        count_key = (
-            "downloads_today" if action == "download" else "conversions_today"
-        )
-        limit = (
-            plan.daily_download_limit
-            if action == "download"
-            else plan.daily_conversion_limit
-        )
-        if limit is not None and int(row.get(count_key) or 0) >= limit:
-            return False, "free_daily_limit_reached"
+        if free_uses_remaining(row, action) == 0:
+            return False, f"plan_free_{action}_limit_reached"
         return True, None
 
     if plan_type == "subscription":
@@ -283,7 +279,9 @@ async def check_usage_allowed(
             not isinstance(package_expires_at, datetime)
             or _as_utc(package_expires_at) <= now
         ):
-            await db.set_user_plan(user_id, "free", None)
+            await db.set_user_plan(
+                user_id, "free", None, expected_expired_plan=(plan_key, package_expires_at)
+            )
             return False, "package_expired"
         if int((row or {}).get("package_uses_remaining") or 0) <= 0:
             return False, "package_depleted"
@@ -309,12 +307,8 @@ async def increment_usage(user_id: int, action: Action) -> dict | None:
     plan_type = str((row or {}).get("plan_type") or plan.plan_type)
 
     if plan_type == "free":
-        now = datetime.now(timezone.utc)
-        await db.prepare_free_usage_window(
-            user_id,
-            now=now,
-            next_reset_at=now + timedelta(days=1),
-        )
+        if row is None:
+            await db.register_user(user_id)
         return await db.increment_free_usage(user_id, action)
 
     if plan_type == "package":

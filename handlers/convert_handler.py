@@ -183,34 +183,34 @@ async def cb_convert(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer(t(lang, "invalid_selection"), show_alert=True)
         return
 
-    usage_allowed, reason_key = await check_usage_allowed(
-        user_id,
-        "conversion",
-        request.file_size,
-    )
-    if not usage_allowed:
-        await callback.answer(
-            t(lang, reason_key or "plan_upgrade_required"),
-            show_alert=True,
-        )
-        return
-
-    allowed, reason = await rate_limiter.check(user_id)
-    if not allowed:
-        await callback.answer(reason, show_alert=True)
-        return
-
     if user_id in _active_conversions:
         await callback.answer(t(lang, "active_conversion_warning"), show_alert=True)
         return
 
-    await callback.answer()
     _active_conversions.add(user_id)
-    _conversion_store.pop(token, None)
     session_dir: Path | None = None
     status_msg = callback.message
 
     try:
+        usage_allowed, reason_key = await check_usage_allowed(
+            user_id,
+            "conversion",
+            request.file_size,
+        )
+        if not usage_allowed:
+            await callback.answer(
+                t(lang, reason_key or "plan_upgrade_required"),
+                show_alert=True,
+            )
+            return
+
+        allowed, reason = await rate_limiter.check(user_id)
+        if not allowed:
+            await callback.answer(reason, show_alert=True)
+            return
+
+        await callback.answer()
+        _conversion_store.pop(token, None)
         if status_msg:
             await status_msg.edit_text(t(lang, "conversion_converting"))
 

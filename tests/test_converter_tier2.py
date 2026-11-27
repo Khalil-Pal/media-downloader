@@ -17,7 +17,9 @@ import fitz
 import pymupdf4llm
 from docx import Document
 from openpyxl import load_workbook
+from PIL import Image, ImageCms
 from pptx import Presentation
+from pptx.enum.text import MSO_AUTO_SIZE
 
 from config.settings import settings
 from handlers import convert_handler
@@ -295,6 +297,56 @@ class Tier2ConversionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     cleanup_conversion_session(session)
                 self._assert_download_root_empty()
+
+    async def test_docx_to_pptx_splits_dense_sections_and_fits_text(self) -> None:
+        session = create_conversion_session()
+        try:
+            source = session / "dense.docx"
+            document = Document()
+            document.add_heading("One section", level=1)
+            body = [f"Paragraph {index}" for index in range(13)]
+            for text in body:
+                document.add_paragraph(text)
+            document.save(source)
+
+            slides = Presentation(await convert_file(source, "pptx", DOCX_MIME)).slides
+            self.assertEqual(len(slides), 3)
+            recovered = []
+            for slide in slides:
+                self.assertEqual(slide.shapes.title.text, "One section")
+                text_frame = slide.placeholders[1].text_frame
+                self.assertTrue(text_frame.word_wrap)
+                self.assertEqual(text_frame.auto_size, MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE)
+                recovered.extend(paragraph.text for paragraph in text_frame.paragraphs)
+            self.assertEqual(recovered, body)
+        finally:
+            cleanup_conversion_session(session)
+        self._assert_download_root_empty()
+
+    async def test_image_conversion_preserves_orientation_profile_and_alpha(self) -> None:
+        session = create_conversion_session()
+        try:
+            source = session / "portrait.png"
+            icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+            source_image = Image.new("RGBA", (16, 24), (150, 40, 10, 120))
+            source_image.putpixel((0, 0), (12, 34, 56, 0))
+            exif = source_image.getexif()
+            exif[274] = 6
+            source_image.save(source, exif=exif, icc_profile=icc)
+
+            with Image.open(await convert_file(source, "webp")) as converted:
+                self.assertEqual(converted.size, (24, 16))
+                self.assertEqual(converted.info.get("icc_profile"), icc)
+                self.assertEqual(converted.getpixel((23, 0)), (12, 34, 56, 0))
+                self.assertEqual(converted.getpixel((0, 0)), (150, 40, 10, 120))
+
+            with Image.open(await convert_file(source, "jpg")) as converted:
+                self.assertEqual(converted.size, (24, 16))
+                self.assertEqual(converted.mode, "RGB")
+                self.assertEqual(converted.info.get("icc_profile"), icc)
+        finally:
+            cleanup_conversion_session(session)
+        self._assert_download_root_empty()
 
     async def test_libreoffice_profiles_are_unique_and_removed(self) -> None:
         sessions = [create_conversion_session(), create_conversion_session()]

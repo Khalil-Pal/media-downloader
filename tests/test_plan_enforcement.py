@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 os.environ.setdefault("BOT_TOKEN", "123456:test-token")
 
 from config.settings import settings
-from handlers import convert_handler, downloader_handler
+from handlers import callbacks, convert_handler, downloader_handler
 from handlers.menu import _my_plan_text
 from handlers.payment_handler import _plans_overview
 from services import db
@@ -101,9 +102,9 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
     def test_catalog_is_the_single_source_of_truth(self) -> None:
         self.assertIs(PLANS, COMPATIBILITY_PLANS)
         self.assertNotIn("free", PURCHASABLE_PLANS)
-        self.assertEqual(PLANS["free"].duration_days, 2)
-        self.assertEqual(PLANS["free"].daily_download_limit, 10)
-        self.assertEqual(PLANS["free"].daily_conversion_limit, 3)
+        self.assertIsNone(PLANS["free"].duration_days)
+        self.assertEqual(PLANS["free"].free_download_limit, 3)
+        self.assertEqual(PLANS["free"].free_conversion_limit, 2)
         self.assertEqual(PLANS["starter_pack"].package_uses, 15)
         self.assertEqual(PLANS["pro_pack"].package_uses, 60)
         self.assertEqual(PLANS["ultra_pack"].package_uses, 150)
@@ -151,78 +152,95 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
         details = await db.get_user_plan_details(paid_user)
         self.assertNotIn("priority_level", details)
 
-    async def test_free_daily_limit_and_lazy_reset(self) -> None:
+    async def test_free_download_limit_is_shared_by_video_and_audio(self) -> None:
         user_id = 2001
         await db.set_user_lang(user_id, "en")
-        await db.set_user_mode(user_id, "converter")
-
-        self.assertEqual(
-            await check_usage_allowed(user_id, "download", 1),
-            (True, None),
+        await db.set_user_mode(user_id, "downloader")
+        url = "https://www.tiktok.com/@creator/video/1234567890"
+        info = MediaInfo(
+            title="Free media", uploader="Creator", duration="0:01",
+            platform="TikTok", file_size_str="5 B", file_size_bytes=5,
         )
-        for _ in range(10):
-            await increment_usage(user_id, "download")
 
-        self.assertEqual(
-            await check_usage_allowed(user_id, "download", 1),
-            (False, "free_daily_limit_reached"),
+        async def download_media(*, audio_only, **kwargs):
+            session = settings.download_path / "free-download"
+            session.mkdir()
+            path = session / ("sample.mp3" if audio_only else "sample.mp4")
+            path.write_bytes(b"media")
+            return DownloadResult(success=True, file_path=path, info=info)
+
+        bot = SimpleNamespace(
+            send_video=AsyncMock(),
+            send_audio=AsyncMock(side_effect=[RuntimeError("upload failed"), None]),
         )
-        row = await db.get_user_plan(user_id)
-        self.assertEqual(row["downloads_today"], 10)
-        self.assertEqual(row["conversions_today"], 0)
-        self.assertIsNotNone(row["free_started_at"])
-        self.assertIsNotNone(row["usage_reset_at"])
+        with (
+            patch.object(downloader_handler, "fetch_info", AsyncMock(return_value=info)) as fetch_info,
+            patch.object(downloader_handler, "download_media", side_effect=download_media),
+            patch.object(downloader_handler.rate_limiter, "check", AsyncMock(return_value=(True, ""))),
+            patch.object(downloader_handler, "get_video_dimensions", return_value=(360, 640)),
+            patch.object(downloader_handler.logger, "exception"),
+            patch("utils.validators._host_resolves_publicly", return_value=True),
+        ):
+            for audio_only in (True, False, True, False):
+                message, _ = _message(user_id)
+                message.text = url
+                await downloader_handler.handle_url_message(message, bot)
+                keyboard = message.answer.await_args.kwargs["reply_markup"]
+                quality = "audio" if audio_only else "best"
+                data = next(
+                    button.callback_data
+                    for row in keyboard.inline_keyboard
+                    for button in row
+                    if button.callback_data.startswith(f"quality:{quality}:")
+                )
+                callback = SimpleNamespace(
+                    from_user=message.from_user,
+                    data=data,
+                    message=_message(123456)[0],
+                    answer=AsyncMock(),
+                )
+                await callbacks.cb_quality(callback, bot)
 
-        message, _ = _message(user_id)
-        with patch.object(
-            downloader_handler,
-            "fetch_info",
-            new=AsyncMock(),
-        ) as fetch_info:
-            await downloader_handler._run_download(
-                message,
-                SimpleNamespace(),
-                "https://example.com/media",
-            )
-        fetch_info.assert_not_awaited()
+            message, _ = _message(user_id)
+            await downloader_handler._run_download(message, bot, url, audio_only=True)
+
+        self.assertEqual(fetch_info.await_count, 4)
+        self.assertEqual(bot.send_video.await_count, 2)
+        self.assertEqual(bot.send_audio.await_count, 2)
         self.assertEqual(
             message.answer.await_args.args[0],
-            "You've reached today's Free Plan usage limit. "
-            "Use /upgrade to continue.",
+            "You've used all your free downloads. Use /upgrade to continue downloading.",
         )
+        row = await db.get_user_plan(user_id)
+        self.assertEqual(row["free_downloads_used"], 3)
+        self.assertEqual(row["free_conversions_used"], 0)
 
-        db._memory_users[user_id]["conversions_today"] = 2
-        db._memory_users[user_id]["usage_reset_at"] = (
-            datetime.now(timezone.utc) - timedelta(seconds=1)
-        )
-        self.assertEqual(
-            await check_usage_allowed(user_id, "download", 1),
-            (True, None),
-        )
-        reset = await db.get_user_plan(user_id)
-        self.assertEqual(reset["downloads_today"], 0)
-        self.assertEqual(reset["conversions_today"], 0)
-        self.assertGreater(reset["usage_reset_at"], datetime.now(timezone.utc))
-
-    async def test_free_two_day_window_expires_with_distinct_reason(self) -> None:
+    async def test_free_conversions_ignore_old_trial_and_survive_paid_plan(self) -> None:
         user_id = 2002
         await db.set_user_lang(user_id, "en")
         await db.set_user_mode(user_id, "converter")
-        self.assertTrue((await check_usage_allowed(user_id, "conversion", 1))[0])
-        db._memory_users[user_id]["free_started_at"] = (
-            datetime.now(timezone.utc) - timedelta(days=2, seconds=1)
+        past = datetime.now(timezone.utc) - timedelta(days=30)
+        db._memory_users[user_id].update(
+            free_started_at=past, usage_reset_at=past, conversions_today=3,
         )
+        self.assertTrue((await check_usage_allowed(user_id, "conversion", 1))[0])
+        await increment_usage(user_id, "conversion")
+        self.assertIn("Conversions remaining: 1", await _my_plan_text(user_id, "en"))
+        await increment_usage(user_id, "conversion")
+        self.assertIsNone(await increment_usage(user_id, "conversion"))
+        await db.activate_user_plan(user_id, PLANS["annual"])
+        await db.set_user_plan(user_id, "free", None)
 
         self.assertEqual(
             await check_usage_allowed(user_id, "conversion", 1),
-            (False, "free_expired"),
+            (False, "plan_free_conversion_limit_reached"),
         )
+        self.assertEqual(await check_usage_allowed(user_id, "download", 1), (True, None))
         message, _ = _document(user_id)
         await convert_handler.handle_convertible_file(message)
         self.assertEqual(
             message.answer.await_args.args[0],
-            "Your 2-day Free Starter period has ended. "
-            "Use /upgrade to continue.",
+            "You've used all your free conversions. Use /upgrade to continue converting.",
         )
 
     async def test_downloader_pro_allows_downloads_but_never_conversions(
@@ -413,6 +431,43 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
             (True, None),
         )
 
+    async def test_large_youtube_video_preserves_telethon_delivery_and_dimensions(self) -> None:
+        user_id = 2014
+        await db.activate_user_plan(user_id, PLANS["downloader_pro"])
+        session = settings.download_path / "large-session"
+        session.mkdir()
+        file_path = session / "large.mp4"
+        size = downloader_handler.SMALL_FILE_LIMIT + 1
+        with file_path.open("wb") as handle:
+            handle.truncate(size)
+        media_info = MediaInfo(
+            title="Large video", uploader="Creator", duration="5:00", platform="Youtube",
+            file_size_str="50 MiB", duration_seconds=300, file_size_bytes=size,
+        )
+        result = DownloadResult(success=True, file_path=file_path, info=media_info)
+        message, _ = _message(user_id)
+        bot = SimpleNamespace(send_video=AsyncMock(), send_audio=AsyncMock())
+
+        with (
+            patch.object(downloader_handler, "fetch_info", AsyncMock(return_value=media_info)),
+            patch.object(downloader_handler, "download_media", AsyncMock(return_value=result)),
+            patch.object(downloader_handler, "get_video_dimensions", return_value=(1920, 1080)),
+            patch.object(downloader_handler, "upload_large_file", new=AsyncMock()) as upload,
+            self.assertLogs(downloader_handler.logger, level="INFO") as logs,
+        ):
+            await downloader_handler._run_download(message, bot, "https://youtu.be/example")
+
+        upload.assert_awaited_once()
+        upload_args = upload.await_args.kwargs
+        self.assertEqual(upload_args["file_path"], file_path)
+        self.assertEqual(upload_args["chat_id"], user_id)
+        self.assertFalse(upload_args["is_audio"])
+        self.assertEqual((upload_args["width"], upload_args["height"], upload_args["duration"]), (1920, 1080, 300))
+        self.assertIn("session=large-session platform=YouTube", logs.output[0])
+        bot.send_video.assert_not_awaited()
+        bot.send_audio.assert_not_awaited()
+        self.assertFalse(session.exists())
+
     async def test_package_uses_one_shared_depleting_counter(self) -> None:
         user_id = 2006
         await db.set_user_lang(user_id, "en")
@@ -549,7 +604,7 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
         markup = message.answer.await_args.kwargs["reply_markup"]
         callback_data = markup.inline_keyboard[0][0].callback_data
 
-        for _ in range(3):
+        for _ in range(2):
             await increment_usage(user_id, "conversion")
 
         callback = SimpleNamespace(
@@ -562,10 +617,55 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
         await convert_handler.cb_convert(callback, bot)
 
         self.assertIn(
-            "Free Plan usage limit",
+            "all your free conversions",
             callback.answer.await_args.args[0],
         )
         bot.download.assert_not_awaited()
+
+    async def test_duplicate_conversion_click_only_uses_one_free_conversion(self) -> None:
+        user_id = 2013
+        await db.set_user_lang(user_id, "en")
+        await db.set_user_mode(user_id, "converter")
+        message, status = _document(user_id)
+        await convert_handler.handle_convertible_file(message)
+        keyboard = message.answer.await_args.kwargs["reply_markup"]
+        data = keyboard.inline_keyboard[0][0].callback_data
+        status.chat = message.chat
+
+        answering = asyncio.Event()
+        release = asyncio.Event()
+
+        async def answer():
+            answering.set()
+            await release.wait()
+
+        async def download(_file_id, destination):
+            destination.write(b"image")
+
+        async def convert(input_path, target_format, _mime_type):
+            output = input_path.with_suffix(f".{target_format}")
+            output.write_bytes(b"converted image")
+            return output
+
+        first = SimpleNamespace(from_user=message.from_user, data=data, message=status, answer=answer)
+        duplicate = SimpleNamespace(from_user=message.from_user, data=data, message=status, answer=AsyncMock())
+        bot = SimpleNamespace(download=AsyncMock(side_effect=download), send_document=AsyncMock())
+
+        with (
+            patch.object(convert_handler.rate_limiter, "check", AsyncMock(return_value=(True, ""))),
+            patch.object(convert_handler, "convert_file", side_effect=convert),
+        ):
+            task = asyncio.create_task(convert_handler.cb_convert(first, bot))
+            try:
+                await asyncio.wait_for(answering.wait(), timeout=3)
+                await convert_handler.cb_convert(duplicate, bot)
+            finally:
+                release.set()
+                await task
+
+        self.assertTrue(duplicate.answer.await_args.kwargs["show_alert"])
+        bot.send_document.assert_awaited_once()
+        self.assertEqual((await db.get_user_plan(user_id))["free_conversions_used"], 1)
 
     async def test_admin_bypasses_expiry_limits_features_and_size(self) -> None:
         admin_id = settings.admin_id
@@ -601,6 +701,8 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
             "conversions_today",
             "usage_reset_at",
             "free_started_at",
+            "free_downloads_used",
+            "free_conversions_used",
             "package_uses_remaining",
             "package_expires_at",
         ):
@@ -627,8 +729,8 @@ class PlanEnforcementTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("check_plan_access", handler_source)
 
         required_keys = {
-            "free_daily_limit_reached",
-            "free_expired",
+            "plan_free_download_limit_reached",
+            "plan_free_conversion_limit_reached",
             "plan_feature_not_included",
             "file_too_large_for_plan",
             "package_depleted",
